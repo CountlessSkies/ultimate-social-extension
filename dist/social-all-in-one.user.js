@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Social All-in-One
 // @namespace    github.com/CountlessSkies/ultimate-social-extension
-// @version      2026.12.8.0055
+// @version      2026.12.8.0104
 // @description  Media download and quick save for Facebook, Instagram, Threads, TikTok and YouTube.
 // @match        https://*.facebook.com/*
 // @match        https://*.instagram.com/*
@@ -3125,36 +3125,69 @@ location.hostname.includes('instagram.com') && (() => {
     const name = (location.pathname.match(/^\/([A-Za-z0-9._]+)\/?(?:$|reels\/|tagged\/|saved\/)/) || [])[1];
     return name && !NOT_PROFILES.has(name.toLowerCase()) ? name : null;
   };
-  // ---- Whole profile: every post of the Posts tab ----
-  // The posts come from the query the profile grid itself pages with,
-  // PolarisProfilePostsTabContentQuery_connection (web_profile_info and
-  // /feed/user/ are gone). It is sent from scratch: doc id, Relay provided
-  // variables and tokens are read from Instagram's own modules, so a new
-  // doc id after an Instagram update is picked up. Pages are paced and the
-  // run backs off on rate limits and stops on a checkpoint/login page.
-  const TIMELINE_QUERY = 'PolarisProfilePostsTabContentQuery_connection';
-  const TIMELINE_ROOT = 'xdt_api__v1__feed__user_timeline_graphql_connection';
+  // ---- Whole profile: posts, reels, tagged, highlights ----
+  // Each source is the query Instagram's own profile pages with (the REST
+  // feeds web_profile_info and /feed/user/ are gone), sent from scratch:
+  // doc id, Relay provided variables and tokens are read from Instagram's
+  // modules, so a new doc id after an Instagram update is picked up. The
+  // Reels and Tagged queries load with their tab, so a run opens that tab
+  // first; the highlights query falls back to a known provided variable.
+  // Pages are paced, rate limits back off and a checkpoint/login page stops
+  // the run.
   const PAGE_SIZE = 24;
+  const QUERIES = {
+    posts: {
+      name: 'PolarisProfilePostsTabContentQuery_connection',
+      root: 'xdt_api__v1__feed__user_timeline_graphql_connection',
+    },
+    reels: {
+      name: 'PolarisProfileReelsTabContentQuery_connection',
+      root: 'fetch__XDTUserDict',
+      pick: (data) => data.fetch__XDTUserDict?.clips_connection,
+      tab: 'reels',
+    },
+    tagged: {
+      name: 'PolarisProfileTaggedTabContentQuery_connection',
+      root: 'xdt_api__v1__usertags__user_id__feed_connection',
+      tab: 'tagged',
+    },
+    highlightTray: { name: 'PolarisProfileStoryHighlightsTrayContentQuery', root: 'highlights' },
+    highlights: {
+      name: 'PolarisStoriesV3HighlightsPageQuery',
+      root: 'xdt_api__v1__feed__reels_media__connection',
+      // Without it the query answers with empty highlights.
+      provided: { __relay_internal__pv__PolarisCommunityNoteStoriesLabelEnabledrelayprovider: false },
+    },
+  };
+  const SOURCE_LABELS = { posts: 'Bài viết', reels: 'Reels', tagged: 'Được gắn thẻ', highlights: 'Highlights' };
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const jitter = (ms) => ms * (0.75 + Math.random() * 0.5);
   const pageRequire = (name) => {
     try { return unsafeWindow.require(name); } catch (_) { return null; }
   };
+  const stopped = (run) => {
+    if (run.stopped) throw new Error('Đã dừng');
+  };
 
-  function timelineBody(username, after) {
-    const query = pageRequire(`${TIMELINE_QUERY}.graphql`);
-    const docId = query?.params?.id || pageRequire(`${TIMELINE_QUERY}_instagramRelayOperation`);
+  // Opens the profile tab whose query module is missing (it loads with the tab).
+  async function ensureQuery(query, username) {
+    if (!query.tab || pageRequire(`${query.name}.graphql`)?.params) return;
+    const link = [...document.querySelectorAll('a[href]')]
+      .find((a) => a.getAttribute('href').toLowerCase() === `/${username.toLowerCase()}/${query.tab}/`);
+    if (!link) throw new Error(`Không thấy tab ${query.tab} trên trang profile`);
+    link.click();
+    for (let t = 0; t < 50 && !pageRequire(`${query.name}.graphql`)?.params; t++) await sleep(200);
+  }
+
+  function queryBody(query, variables) {
+    const module = pageRequire(`${query.name}.graphql`);
+    const docId = module?.params?.id || pageRequire(`${query.name}_instagramRelayOperation`);
     const token = pageRequire('DTSGInitialData')?.token;
     if (!docId || !token) throw new Error('Chưa đọc được truy vấn của Instagram — tải lại trang profile rồi thử lại');
-    const provided = {};
-    for (const [key, provider] of Object.entries(query?.params?.providedVariables || {})) {
+    const provided = { ...(module?.params ? {} : query.provided) };
+    for (const [key, provider] of Object.entries(module?.params?.providedVariables || {})) {
       try { provided[key] = typeof provider?.get === 'function' ? provider.get() : provider; } catch (_) {}
     }
-    const variables = {
-      after, before: null, first: PAGE_SIZE, last: null, username,
-      data: { count: PAGE_SIZE, include_reel_media_seen_timestamp: true, include_relationship_info: true, latest_besties_reel_media: true, latest_reel_media: true },
-      ...provided,
-    };
     const lsd = pageRequire('LSD')?.token || '';
     return {
       lsd,
@@ -3165,19 +3198,19 @@ location.hostname.includes('instagram.com') && (() => {
         jazoest: `2${[...token].reduce((sum, c) => sum + c.charCodeAt(0), 0)}`,
         lsd,
         fb_api_caller_class: 'RelayModern',
-        fb_api_req_friendly_name: TIMELINE_QUERY,
+        fb_api_req_friendly_name: query.name,
         server_timestamps: 'true',
-        variables: JSON.stringify(variables),
+        variables: JSON.stringify({ ...variables, ...provided }),
         doc_id: String(docId),
       }),
     };
   }
 
-  // One page of posts; retries with backoff on rate limits and bad answers.
-  async function timelinePage(username, after, run) {
+  // One GraphQL answer; retries with backoff on rate limits and bad answers.
+  async function runQuery(query, variables, run) {
     for (let attempt = 0; ; attempt++) {
-      if (run.stopped) throw new Error('Đã dừng');
-      const { body, lsd } = timelineBody(username, after);
+      stopped(run);
+      const { body, lsd } = queryBody(query, variables);
       const res = await withoutDprCookie(() => fetch('/graphql/query', {
         method: 'POST',
         credentials: 'include',
@@ -3185,9 +3218,9 @@ location.hostname.includes('instagram.com') && (() => {
           'content-type': 'application/x-www-form-urlencoded',
           'x-csrftoken': (document.cookie.match(/(?:^|; )csrftoken=([^;]+)/) || [])[1] || '',
           'x-ig-app-id': findAppId(),
-          'x-fb-friendly-name': TIMELINE_QUERY,
+          'x-fb-friendly-name': query.name,
           'x-fb-lsd': lsd,
-          'x-root-field-name': TIMELINE_ROOT,
+          'x-root-field-name': query.root,
         },
         body,
       }));
@@ -3196,69 +3229,181 @@ location.hostname.includes('instagram.com') && (() => {
       }
       let data = null;
       try { data = JSON.parse(await res.text()); } catch (_) {}
-      const connection = data?.data?.[TIMELINE_ROOT];
-      if (connection) return connection;
+      const result = data?.data && (query.pick ? query.pick(data.data) : data.data[query.root]);
+      if (result) return result;
       const message = JSON.stringify(data?.errors || data || '').slice(0, 200);
       if (/checkpoint_required|login_required/.test(message)) throw new Error('Instagram yêu cầu xác minh/đăng nhập lại — đã dừng');
       const limited = res.status === 429 || /1675004|rate|limit/i.test(message);
-      if (attempt >= 5) throw new Error(`Instagram không trả danh sách bài (${res.status}${limited ? ', bị giới hạn tốc độ' : ''})`);
+      if (attempt >= 5) throw new Error(`Instagram không trả dữ liệu (${res.status}${limited ? ', bị giới hạn tốc độ' : ''})`);
       const wait = Math.min(60000, jitter(2000 * 2 ** attempt));
       run.status(`${limited ? 'Bị giới hạn tốc độ' : 'Lỗi tạm thời'} — thử lại sau ${Math.round(wait / 1000)} giây…`);
       await sleep(wait);
     }
   }
 
-  // Downloads of one post: carousel items or the post itself. A node the
-  // timeline sent without media (rare) is fetched again by its id.
-  async function postDownloads(node) {
-    const build = (post) => (post.carousel_media?.length ? post.carousel_media : [post]).map((item) => toDownload(item, post));
-    try {
-      if (node.carousel_media_count && (node.carousel_media?.length || 0) < node.carousel_media_count) throw new Error('incomplete');
-      return build(node);
-    } catch (_) {
-      return build(await mediaInfo(String(node.pk || node.id).split('_')[0]));
-    }
-  }
-
-  async function downloadProfile(username, options, run) {
+  // The nodes of a paged connection, page by page (~2 s apart).
+  async function* pagedNodes(query, variablesFor, run, label) {
     let after = null;
-    let posts = 0;
     for (let page = 1; ; page++) {
-      run.status(`Đang quét trang ${page}…`);
-      const connection = await timelinePage(username, after, run);
-      for (const { node } of connection.edges || []) {
-        if (run.stopped) throw new Error('Đã dừng');
-        if (options.limit && posts >= options.limit) return;
-        posts++;
-        const progress = () => run.status(`Bài ${posts}${options.limit ? `/${options.limit}` : ''} · đã tải ${run.saved} file · bỏ qua ${run.skipped} file đã có`);
-        progress();
-        let files;
-        try {
-          files = await postDownloads(node);
-        } catch (err) {
-          run.failed++;
-          continue;
-        }
-        for (const media of files) {
-          if (options.type !== 'all' && media.type !== options.type) continue;
-          if (scWasSaved(makeFilename(media))) {
-            run.skipped++;
-            continue;
-          }
-          try {
-            await scQueue(() => save(media));
-            run.saved++;
-          } catch (_) {
-            run.failed++;
-          }
-          progress();
-          await sleep(jitter(250));
-        }
-      }
+      run.status(`${label}: đang quét trang ${page}…`);
+      const connection = await runQuery(query, variablesFor(after), run);
+      for (const edge of connection.edges || []) yield edge.node;
       const info = connection.page_info || {};
       if (!info.has_next_page || !info.end_cursor) return;
       after = info.end_cursor;
       await sleep(jitter(2000));
+    }
+  }
+
+  const userIds = new Map();
+  async function userIdOf(username) {
+    const key = username.toLowerCase();
+    if (userIds.has(key)) return userIds.get(key);
+    const html = await (await fetch(`/${encodeURIComponent(username)}/`, { credentials: 'include' })).text();
+    const id = (html.match(/"profile_id":"(\d+)"/) || html.match(/"page_id":"profilePage_(\d+)"/) || [])[1];
+    if (!id) throw new Error('Không tìm được ID của tài khoản này');
+    userIds.set(key, id);
+    return id;
+  }
+
+  // Downloads of one post: carousel items or the post itself. A node sent
+  // without its media (carousel items or video links missing) is fetched
+  // again by its id.
+  const hasMedia = (item) => item.media_type !== 2 || item.video_dash_manifest || item.video_versions?.length;
+  async function postDownloads(node) {
+    const build = (post) => (post.carousel_media?.length ? post.carousel_media : [post]).map((item) => toDownload(item, post));
+    const items = node.carousel_media?.length ? node.carousel_media : [node];
+    const complete = items.every(hasMedia) && (!node.carousel_media_count || items.length >= node.carousel_media_count);
+    try {
+      if (complete) return build(node);
+    } catch (_) {}
+    return build(await mediaInfo(String(node.pk || node.id).split('_')[0]));
+  }
+
+  // Posts whose files were all saved (with every media type) are remembered
+  // by shortcode, so a later run skips them without fetching anything.
+  const postDone = (code) => !!(code && GM_getValue(`igpost:${code}`, 0));
+  const markPostDone = (code) => code && GM_setValue(`igpost:${code}`, Date.now());
+
+  async function saveFiles(files, options, run) {
+    const failedBefore = run.failed;
+    for (const media of files) {
+      stopped(run);
+      if (options.type !== 'all' && media.type !== options.type) continue;
+      if (scWasSaved(makeFilename(media))) {
+        run.skipped++;
+        continue;
+      }
+      try {
+        await scQueue(() => save(media));
+        run.saved++;
+      } catch (_) {
+        run.failed++;
+      }
+      run.progress();
+      await sleep(jitter(250));
+    }
+    return run.failed === failedBefore;
+  }
+
+  // A post-like node (post, reel, tagged post): skip it when known, else save it.
+  async function savePost(node, options, run, load = postDownloads) {
+    if (postDone(node.code)) {
+      run.skipped++;
+      return;
+    }
+    let files;
+    try {
+      files = await load(node);
+    } catch (_) {
+      run.failed++;
+      return;
+    }
+    if (await saveFiles(files, options, run) && options.type === 'all') markPostDone(node.code);
+  }
+
+  async function downloadSource(source, username, options, run) {
+    const label = SOURCE_LABELS[source];
+    let count = 0;
+    const counted = () => {
+      if (options.limit && count >= options.limit) return false;
+      count++;
+      run.progress = () => run.status(`${label}: ${count}${options.limit ? `/${options.limit}` : ''} · đã tải ${run.saved} file · bỏ qua ${run.skipped} mục đã có`);
+      run.progress();
+      return true;
+    };
+    if (source === 'posts') {
+      const nodes = pagedNodes(QUERIES.posts, (after) => ({
+        after, before: null, first: PAGE_SIZE, last: null, username,
+        data: { count: PAGE_SIZE, include_reel_media_seen_timestamp: true, include_relationship_info: true, latest_besties_reel_media: true, latest_reel_media: true },
+      }), run, label);
+      for await (const node of nodes) {
+        stopped(run);
+        if (!counted()) return;
+        run.seen.add(node.code);
+        await savePost(node, options, run);
+      }
+      return;
+    }
+    const userId = await userIdOf(username);
+    if (source === 'reels' || source === 'tagged') {
+      const query = QUERIES[source];
+      await ensureQuery(query, username);
+      const nodes = pagedNodes(query, (after) => (source === 'reels'
+        ? { after, before: null, first: 12, last: null, id: userId, data: { include_feed_video: true, page_size: 12, target_user_id: userId } }
+        : { after, before: null, first: 12, last: null, count: 12, user_id: userId }), run, label);
+      for await (const node of nodes) {
+        stopped(run);
+        if (!counted()) return;
+        if (source === 'tagged') {
+          await savePost(node, options, run);
+          continue;
+        }
+        // Reels come without video links; those not already met among the
+        // posts are fetched one by one.
+        const reel = node.media || node;
+        if (run.seen.has(reel.code)) continue;
+        await savePost(reel, options, run, async (item) => {
+          const full = await mediaInfo(String(item.pk || item.id).split('_')[0]);
+          await sleep(jitter(1500));
+          return postDownloads(full);
+        });
+      }
+      return;
+    }
+    // Highlights: the tray lists them; their stories come three at a time.
+    const tray = await runQuery(QUERIES.highlightTray, { user_id: userId }, run);
+    const ids = (tray.edges || []).map((edge) => edge.node.id).filter(Boolean);
+    for (let i = 0; i < ids.length; i += 3) {
+      const chunk = ids.slice(i, i + 3);
+      run.status(`${label}: ${Math.min(i + 3, ids.length)}/${ids.length}…`);
+      const connection = await runQuery(QUERIES.highlights, { initial_reel_id: chunk[0], reel_ids: chunk, first: chunk.length, last: null }, run);
+      for (const { node } of connection.edges || []) {
+        count++;
+        run.progress = () => run.status(`${label}: ${count}/${ids.length} · đã tải ${run.saved} file · bỏ qua ${run.skipped} mục đã có`);
+        const files = [];
+        for (const item of node.items || []) {
+          try {
+            files.push({ ...toDownload(item), username: item.user?.username || username });
+          } catch (_) {
+            run.failed++;
+          }
+        }
+        await saveFiles(files, options, run);
+      }
+      await sleep(jitter(2000));
+    }
+  }
+
+  async function downloadProfile(username, options, run) {
+    const startPath = location.pathname;
+    run.seen = new Set();
+    run.progress = () => {};
+    try {
+      for (const source of options.sources) await downloadSource(source, username, options, run);
+    } finally {
+      // Back to the tab the run started on, if it opened Reels/Tagged.
+      if (location.pathname !== startPath) document.querySelector(`a[href="${startPath}"]`)?.click();
     }
   }
 
@@ -3270,16 +3415,19 @@ location.hostname.includes('instagram.com') && (() => {
     panel.className = 'sc-ig-profile-panel';
     panel.innerHTML =
       '<div class="sc-ig-pp-title"></div>' +
-      '<label>Số bài mới nhất <input type="number" min="1" placeholder="tất cả" class="sc-ig-pp-limit"></label>' +
+      '<div class="sc-ig-pp-sources">' +
+      Object.entries(SOURCE_LABELS).map(([key, label]) => `<label><input type="checkbox" value="${key}"${key === 'posts' ? ' checked' : ''}> ${label}</label>`).join('') +
+      '</div>' +
+      '<label title="Áp dụng cho từng mục; Highlights luôn tải hết">Số bài mới nhất <input type="number" min="1" placeholder="tất cả" class="sc-ig-pp-limit"></label>' +
       '<label>Loại <select class="sc-ig-pp-type"><option value="all">Ảnh + video</option><option value="image">Chỉ ảnh</option><option value="video">Chỉ video</option></select></label>' +
       '<div class="sc-ig-pp-row"><button class="sc-ig-pp-start">Bắt đầu</button><button class="sc-ig-pp-close">Đóng</button></div>' +
       '<div class="sc-ig-pp-status">File đã tải trước đó sẽ được bỏ qua.</div>';
-    panel.querySelector('.sc-ig-pp-title').textContent = `Tải toàn bộ bài của @${username}`;
+    panel.querySelector('.sc-ig-pp-title').textContent = `Tải toàn bộ profile @${username}`;
     const statusLine = panel.querySelector('.sc-ig-pp-status');
     const start = panel.querySelector('.sc-ig-pp-start');
     let run = null;
     const finish = (message) => {
-      statusLine.textContent = `${message} — tải ${run.saved} file, bỏ qua ${run.skipped} file đã có${run.failed ? `, lỗi ${run.failed}` : ''}.`;
+      statusLine.textContent = `${message} — tải ${run.saved} file, bỏ qua ${run.skipped} mục đã có${run.failed ? `, lỗi ${run.failed}` : ''}.`;
       start.textContent = 'Bắt đầu';
       run = null;
     };
@@ -3287,11 +3435,13 @@ location.hostname.includes('instagram.com') && (() => {
       if (run) return void (run.stopped = true, statusLine.textContent = 'Đang dừng…');
       const limit = parseInt(panel.querySelector('.sc-ig-pp-limit').value, 10) || 0;
       const type = panel.querySelector('.sc-ig-pp-type').value;
+      const sources = [...panel.querySelectorAll('.sc-ig-pp-sources input:checked')].map((box) => box.value);
+      if (!sources.length) return void (statusLine.textContent = 'Chọn ít nhất một mục để tải.');
       run = { stopped: false, saved: 0, skipped: 0, failed: 0, status: (text) => { statusLine.textContent = text; } };
       start.textContent = 'Dừng';
       const current = run;
       try {
-        await downloadProfile(username, { limit, type }, current);
+        await downloadProfile(username, { limit, type, sources }, current);
         if (run === current) finish('Xong');
       } catch (err) {
         if (run === current) finish(err.message || String(err));
@@ -3444,6 +3594,7 @@ location.hostname.includes('instagram.com') && (() => {
       '.sc-ig-profile-panel{position:fixed;z-index:2147483646;width:260px;padding:12px;border-radius:12px;background:#1c1c1e;color:#f2f2f2;border:1px solid rgba(255,255,255,.12);box-shadow:0 8px 24px rgba(0,0,0,.4);font:13px/1.4 system-ui,sans-serif;display:flex;flex-direction:column;gap:8px}' +
       '.sc-ig-profile-panel label{display:flex;justify-content:space-between;align-items:center;gap:8px}' +
       '.sc-ig-profile-panel input,.sc-ig-profile-panel select{width:110px;padding:4px 6px;border-radius:6px;border:1px solid rgba(255,255,255,.2);background:#2c2c2e;color:inherit;font:inherit}' +
+      '.sc-ig-pp-sources{display:grid;grid-template-columns:1fr 1fr;gap:4px}.sc-ig-pp-sources label{justify-content:flex-start;gap:6px;cursor:pointer}.sc-ig-profile-panel .sc-ig-pp-sources input{width:auto}' +
       '.sc-ig-pp-title{font-weight:600}.sc-ig-pp-row{display:flex;gap:8px}.sc-ig-pp-row button{flex:1;padding:6px;border:0;border-radius:8px;cursor:pointer;font:inherit;font-weight:600;background:#3a3a3c;color:inherit}' +
       `.sc-ig-pp-row .sc-ig-pp-start{background:${SC_ACCENT};color:#fff}.sc-ig-pp-status{color:#aeaeb2;white-space:pre-wrap}` +
       '#sc-ig-page-dl{position:fixed;right:74px;bottom:22px;z-index:2147483646}' +
