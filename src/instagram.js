@@ -803,6 +803,207 @@ location.hostname.includes('instagram.com') && (() => {
     const name = (location.pathname.match(/^\/([A-Za-z0-9._]+)\/?(?:$|reels\/|tagged\/|saved\/)/) || [])[1];
     return name && !NOT_PROFILES.has(name.toLowerCase()) ? name : null;
   };
+  // ---- Whole profile: every post of the Posts tab ----
+  // The posts come from the query the profile grid itself pages with,
+  // PolarisProfilePostsTabContentQuery_connection (web_profile_info and
+  // /feed/user/ are gone). It is sent from scratch: doc id, Relay provided
+  // variables and tokens are read from Instagram's own modules, so a new
+  // doc id after an Instagram update is picked up. Pages are paced and the
+  // run backs off on rate limits and stops on a checkpoint/login page.
+  const TIMELINE_QUERY = 'PolarisProfilePostsTabContentQuery_connection';
+  const TIMELINE_ROOT = 'xdt_api__v1__feed__user_timeline_graphql_connection';
+  const PAGE_SIZE = 24;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const jitter = (ms) => ms * (0.75 + Math.random() * 0.5);
+  const pageRequire = (name) => {
+    try { return unsafeWindow.require(name); } catch (_) { return null; }
+  };
+
+  function timelineBody(username, after) {
+    const query = pageRequire(`${TIMELINE_QUERY}.graphql`);
+    const docId = query?.params?.id || pageRequire(`${TIMELINE_QUERY}_instagramRelayOperation`);
+    const token = pageRequire('DTSGInitialData')?.token;
+    if (!docId || !token) throw new Error('Chưa đọc được truy vấn của Instagram — tải lại trang profile rồi thử lại');
+    const provided = {};
+    for (const [key, provider] of Object.entries(query?.params?.providedVariables || {})) {
+      try { provided[key] = typeof provider?.get === 'function' ? provider.get() : provider; } catch (_) {}
+    }
+    const variables = {
+      after, before: null, first: PAGE_SIZE, last: null, username,
+      data: { count: PAGE_SIZE, include_reel_media_seen_timestamp: true, include_relationship_info: true, latest_besties_reel_media: true, latest_reel_media: true },
+      ...provided,
+    };
+    const lsd = pageRequire('LSD')?.token || '';
+    return {
+      lsd,
+      body: new URLSearchParams({
+        av: pageRequire('CurrentUserInitialData')?.USER_ID || '0',
+        __user: '0', __a: '1', __comet_req: '7',
+        fb_dtsg: token,
+        jazoest: `2${[...token].reduce((sum, c) => sum + c.charCodeAt(0), 0)}`,
+        lsd,
+        fb_api_caller_class: 'RelayModern',
+        fb_api_req_friendly_name: TIMELINE_QUERY,
+        server_timestamps: 'true',
+        variables: JSON.stringify(variables),
+        doc_id: String(docId),
+      }),
+    };
+  }
+
+  // One page of posts; retries with backoff on rate limits and bad answers.
+  async function timelinePage(username, after, run) {
+    for (let attempt = 0; ; attempt++) {
+      if (run.stopped) throw new Error('Đã dừng');
+      const { body, lsd } = timelineBody(username, after);
+      const res = await withoutDprCookie(() => fetch('/graphql/query', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          'x-csrftoken': (document.cookie.match(/(?:^|; )csrftoken=([^;]+)/) || [])[1] || '',
+          'x-ig-app-id': findAppId(),
+          'x-fb-friendly-name': TIMELINE_QUERY,
+          'x-fb-lsd': lsd,
+          'x-root-field-name': TIMELINE_ROOT,
+        },
+        body,
+      }));
+      if (res.redirected && /\/(challenge|checkpoint|accounts\/login|restriction)/.test(res.url)) {
+        throw new Error('Instagram yêu cầu xác minh/đăng nhập lại — đã dừng để giữ an toàn tài khoản');
+      }
+      let data = null;
+      try { data = JSON.parse(await res.text()); } catch (_) {}
+      const connection = data?.data?.[TIMELINE_ROOT];
+      if (connection) return connection;
+      const message = JSON.stringify(data?.errors || data || '').slice(0, 200);
+      if (/checkpoint_required|login_required/.test(message)) throw new Error('Instagram yêu cầu xác minh/đăng nhập lại — đã dừng');
+      const limited = res.status === 429 || /1675004|rate|limit/i.test(message);
+      if (attempt >= 5) throw new Error(`Instagram không trả danh sách bài (${res.status}${limited ? ', bị giới hạn tốc độ' : ''})`);
+      const wait = Math.min(60000, jitter(2000 * 2 ** attempt));
+      run.status(`${limited ? 'Bị giới hạn tốc độ' : 'Lỗi tạm thời'} — thử lại sau ${Math.round(wait / 1000)} giây…`);
+      await sleep(wait);
+    }
+  }
+
+  // Downloads of one post: carousel items or the post itself. A node the
+  // timeline sent without media (rare) is fetched again by its id.
+  async function postDownloads(node) {
+    const build = (post) => (post.carousel_media?.length ? post.carousel_media : [post]).map((item) => toDownload(item, post));
+    try {
+      if (node.carousel_media_count && (node.carousel_media?.length || 0) < node.carousel_media_count) throw new Error('incomplete');
+      return build(node);
+    } catch (_) {
+      return build(await mediaInfo(String(node.pk || node.id).split('_')[0]));
+    }
+  }
+
+  async function downloadProfile(username, options, run) {
+    let after = null;
+    let posts = 0;
+    for (let page = 1; ; page++) {
+      run.status(`Đang quét trang ${page}…`);
+      const connection = await timelinePage(username, after, run);
+      for (const { node } of connection.edges || []) {
+        if (run.stopped) throw new Error('Đã dừng');
+        if (options.limit && posts >= options.limit) return;
+        posts++;
+        const progress = () => run.status(`Bài ${posts}${options.limit ? `/${options.limit}` : ''} · đã tải ${run.saved} file · bỏ qua ${run.skipped} file đã có`);
+        progress();
+        let files;
+        try {
+          files = await postDownloads(node);
+        } catch (err) {
+          run.failed++;
+          continue;
+        }
+        for (const media of files) {
+          if (options.type !== 'all' && media.type !== options.type) continue;
+          if (scWasSaved(makeFilename(media))) {
+            run.skipped++;
+            continue;
+          }
+          try {
+            await scQueue(() => save(media));
+            run.saved++;
+          } catch (_) {
+            run.failed++;
+          }
+          progress();
+          await sleep(jitter(250));
+        }
+      }
+      const info = connection.page_info || {};
+      if (!info.has_next_page || !info.end_cursor) return;
+      after = info.end_cursor;
+      await sleep(jitter(2000));
+    }
+  }
+
+  // The panel: post limit, media type, start/stop and progress.
+  let profilePanel = null;
+  function openProfilePanel(username, anchor) {
+    profilePanel?.remove();
+    const panel = document.createElement('div');
+    panel.className = 'sc-ig-profile-panel';
+    panel.innerHTML =
+      '<div class="sc-ig-pp-title"></div>' +
+      '<label>Số bài mới nhất <input type="number" min="1" placeholder="tất cả" class="sc-ig-pp-limit"></label>' +
+      '<label>Loại <select class="sc-ig-pp-type"><option value="all">Ảnh + video</option><option value="image">Chỉ ảnh</option><option value="video">Chỉ video</option></select></label>' +
+      '<div class="sc-ig-pp-row"><button class="sc-ig-pp-start">Bắt đầu</button><button class="sc-ig-pp-close">Đóng</button></div>' +
+      '<div class="sc-ig-pp-status">File đã tải trước đó sẽ được bỏ qua.</div>';
+    panel.querySelector('.sc-ig-pp-title').textContent = `Tải toàn bộ bài của @${username}`;
+    const statusLine = panel.querySelector('.sc-ig-pp-status');
+    const start = panel.querySelector('.sc-ig-pp-start');
+    let run = null;
+    const finish = (message) => {
+      statusLine.textContent = `${message} — tải ${run.saved} file, bỏ qua ${run.skipped} file đã có${run.failed ? `, lỗi ${run.failed}` : ''}.`;
+      start.textContent = 'Bắt đầu';
+      run = null;
+    };
+    start.addEventListener('click', async () => {
+      if (run) return void (run.stopped = true, statusLine.textContent = 'Đang dừng…');
+      const limit = parseInt(panel.querySelector('.sc-ig-pp-limit').value, 10) || 0;
+      const type = panel.querySelector('.sc-ig-pp-type').value;
+      run = { stopped: false, saved: 0, skipped: 0, failed: 0, status: (text) => { statusLine.textContent = text; } };
+      start.textContent = 'Dừng';
+      const current = run;
+      try {
+        await downloadProfile(username, { limit, type }, current);
+        if (run === current) finish('Xong');
+      } catch (err) {
+        if (run === current) finish(err.message || String(err));
+      }
+    });
+    panel.querySelector('.sc-ig-pp-close').addEventListener('click', () => {
+      if (run) run.stopped = true;
+      panel.remove();
+      if (profilePanel === panel) profilePanel = null;
+    });
+    ['pointerdown', 'mousedown', 'click', 'keydown', 'keypress', 'keyup'].forEach((type) => panel.addEventListener(type, (e) => e.stopPropagation()));
+    const r = anchor.getBoundingClientRect();
+    panel.style.left = `${Math.round(r.left)}px`;
+    panel.style.top = `${Math.round(r.bottom + 8)}px`;
+    document.body.append(panel);
+    profilePanel = panel;
+  }
+
+  function profileAllButton(username) {
+    const button = scButton('overlay', 'stack', 'Tải toàn bộ bài của profile');
+    button.classList.add('sc-ig-profile-all');
+    button.dataset.user = username;
+    const stop = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    ['pointerdown', 'mousedown', 'dblclick'].forEach((type) => button.addEventListener(type, stop, true));
+    button.addEventListener('click', (e) => {
+      stop(e);
+      openProfilePanel(button.dataset.user, button);
+    }, true);
+    return button;
+  }
+
   function decorateProfileAvatar() {
     document.querySelectorAll('script[type="application/json"]:not([data-sc-pics])').forEach((script) => {
       script.dataset.scPics = '1';
@@ -823,8 +1024,14 @@ location.hostname.includes('instagram.com') && (() => {
     const host = clip.parentElement;
     if (!host) return;
     const existing = host.querySelector(':scope > .sc-ig-avatar');
-    if (existing) return void (existing.dataset.user = username);
+    if (existing) {
+      existing.dataset.user = username;
+      const all = host.querySelector(':scope > .sc-ig-profile-all');
+      if (all) all.dataset.user = username;
+      return;
+    }
     if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+    host.append(profileAllButton(username));
     const button = makeOverlayButton('download', 'Tải ảnh đại diện (HD)', async (user) => {
       const url = profilePics.get(user.toLowerCase());
       if (!url) throw new Error('Chưa có dữ liệu ảnh đại diện — tải lại trang profile rồi thử lại');
@@ -911,7 +1118,13 @@ location.hostname.includes('instagram.com') && (() => {
 
   // Look comes from the shared kit; only placement is set here.
   GM_addStyle(
-    '.sc-ov.sc-ig-grid{left:8px;top:8px}.sc-ov.sc-ig-avatar{right:0;bottom:0}#sc-ig-page-dl{position:fixed;right:74px;bottom:22px;z-index:2147483646}' +
+    '.sc-ov.sc-ig-grid{left:8px;top:8px}.sc-ov.sc-ig-avatar{right:0;bottom:0}.sc-ov.sc-ig-profile-all{left:0;bottom:0}' +
+      '.sc-ig-profile-panel{position:fixed;z-index:2147483646;width:260px;padding:12px;border-radius:12px;background:#1c1c1e;color:#f2f2f2;border:1px solid rgba(255,255,255,.12);box-shadow:0 8px 24px rgba(0,0,0,.4);font:13px/1.4 system-ui,sans-serif;display:flex;flex-direction:column;gap:8px}' +
+      '.sc-ig-profile-panel label{display:flex;justify-content:space-between;align-items:center;gap:8px}' +
+      '.sc-ig-profile-panel input,.sc-ig-profile-panel select{width:110px;padding:4px 6px;border-radius:6px;border:1px solid rgba(255,255,255,.2);background:#2c2c2e;color:inherit;font:inherit}' +
+      '.sc-ig-pp-title{font-weight:600}.sc-ig-pp-row{display:flex;gap:8px}.sc-ig-pp-row button{flex:1;padding:6px;border:0;border-radius:8px;cursor:pointer;font:inherit;font-weight:600;background:#3a3a3c;color:inherit}' +
+      `.sc-ig-pp-row .sc-ig-pp-start{background:${SC_ACCENT};color:#fff}.sc-ig-pp-status{color:#aeaeb2;white-space:pre-wrap}` +
+      '#sc-ig-page-dl{position:fixed;right:74px;bottom:22px;z-index:2147483646}' +
       `#sc-ig-ghost{position:fixed;right:74px;bottom:64px;z-index:2147483646}#sc-ig-ghost[data-active]{background:${SC_ACCENT}!important;border-color:${SC_ACCENT}!important}`,
   );
 
