@@ -177,7 +177,9 @@
       throw new Error(
         `Threads GraphQL trả ${c.status}. Có thể Threads vừa đổi token/API.`,
       );
-    const d = await c.json(),
+    const d = await c.json().catch(() => {
+        throw new Error("Threads không trả dữ liệu bài (có thể vừa đổi API). Mở bài rồi bấm lại.");
+      }),
       u =
         (null == (o = null == d ? void 0 : d.data) ? void 0 : o.data) ||
         (null == d ? void 0 : d.data) ||
@@ -539,7 +541,9 @@
   // More button that downloads every item of the post.
   function threadsMediaCount(post) {
     return [...post.querySelectorAll('img, div[aria-label="Video player"]')].filter((el) => {
-      if (el instanceof HTMLImageElement && (/profile picture|avatar/i.test(el.alt) || el.closest('div[aria-label="Video player"]')))
+      // Images rejected by the per-item decorator (video posters, avatars)
+      // carry no data-sc-dl mark.
+      if (el instanceof HTMLImageElement && (!el.hasAttribute("data-sc-dl") || /profile picture|avatar/i.test(el.alt)))
         return !1;
       const r = el.getBoundingClientRect();
       return r.width >= 120 && r.height >= 120;
@@ -950,7 +954,7 @@
         t.fetch = async (t, o) => {
           const r =
             "string" == typeof t ? t : t instanceof URL ? t.href : t.url;
-          const isGraphql = /\/graphql\//.test(r);
+          const isGraphql = /\/graphql(?:\/|$|\?)/.test(r);
           if (isGraphql) {
             const e = new Headers(
               (null == o ? void 0 : o.headers) ||
@@ -980,7 +984,7 @@
           a = o.prototype.setRequestHeader;
         (o.prototype.open = function (t, e, ...n) {
           return (
-            (this.__scThreadsGraphql = /\/graphql\//.test(String(e))),
+            (this.__scThreadsGraphql = /\/graphql(?:\/|$|\?)/.test(String(e))),
             this.__scThreadsGraphql &&
               this.addEventListener(
                 "loadend",
