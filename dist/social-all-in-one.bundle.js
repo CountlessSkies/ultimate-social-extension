@@ -2491,28 +2491,20 @@ location.hostname.includes('instagram.com') && (() => {
   async function mediaInfo(id) {
     const cached = mediaInfoCache.get(id);
     if (cached && Date.now() - cached.time < INFO_TTL) return cached.item;
-    const apiUrl = `https://i.instagram.com/api/v1/media/${id}/info/`;
-    const headers = { Accept: '*/*', 'X-IG-App-ID': findAppId() };
-    // A content script has host permissions, while a userscript does not.
-    // Tampermonkey makes this cross-origin API request.
-    const payload = await withoutDprCookie(() => new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
-        method: 'GET',
-        url: apiUrl,
-        headers,
-        onload: (result) => {
-          if (result.status < 200 || result.status >= 300) {
-            reject(new Error(`Instagram API: ${result.status}`));
-            return;
-          }
-          try { resolve(JSON.parse(result.responseText)); } catch (_) { reject(new Error('Invalid Instagram API response')); }
-        },
-        onerror: () => reject(new Error('Instagram API request failed')),
-        ontimeout: () => reject(new Error('Instagram API request timed out')),
-      });
-    }));
+    // Same-origin on www: i.instagram.com started answering
+    // {"status":"fail"} for web sessions (2026-12).
+    const headers = {
+      Accept: '*/*',
+      'X-IG-App-ID': findAppId(),
+      'X-CSRFToken': (document.cookie.match(/(?:^|; )csrftoken=([^;]+)/) || [])[1] || '',
+    };
+    const payload = await withoutDprCookie(async () => {
+      const res = await fetch(`/api/v1/media/${id}/info/`, { credentials: 'include', headers });
+      if (!res.ok) throw new Error(`Instagram API: ${res.status}`);
+      try { return await res.json(); } catch (_) { throw new Error('Invalid Instagram API response'); }
+    });
     const item = payload.items?.[0];
-    if (!item) throw new Error('Instagram returned no media');
+    if (!item) throw new Error(`Instagram returned no media${payload.message ? ` (${payload.message})` : ''}`);
     mediaInfoCache.set(id, { item, time: Date.now() });
     return item;
   }
