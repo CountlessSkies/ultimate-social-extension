@@ -1,8 +1,6 @@
 !(function () {
   "use strict";
-  const t = "sc:ig-results";
-  let e = !1,
-    n = {};
+  let n = {};
   const a = new Map(),
     i = new WeakMap(),
     s = new Map(),
@@ -19,8 +17,7 @@
           : t.includes("threads.net") || t.includes("threads.com")
             ? "threads"
             : "unknown";
-    },
-    p = (t) => new Promise((e) => setTimeout(e, t));
+    };
   function h(t) {
     let e = 0n;
     for (const n of t) {
@@ -279,183 +276,6 @@
       (l = void 0), g();
     });
     for (const ms of [150, 400, 800]) setTimeout(g, ms);
-  }
-  // Instagram private API through the tab's session. Rate limits (429) are
-  // retried with a growing pause instead of aborting a long scan.
-  async function b(t, log) {
-    for (let attempt = 1; ; attempt++) {
-      const e = await unsafeWindow.fetch(`https://i.instagram.com${t}`, {
-        credentials: "include",
-        headers: {
-          "X-IG-App-ID": "936619743392459",
-          "X-Requested-With": "XMLHttpRequest",
-          Accept: "application/json",
-        },
-      });
-      if (e.status === 429 && attempt <= 3) {
-        const wait = 30 * attempt;
-        log && log(`Instagram giới hạn tốc độ (429), chờ ${wait}s rồi thử lại…`);
-        await p(wait * 1e3);
-        continue;
-      }
-      if (!e.ok)
-        throw new Error(
-          `Instagram trả ${e.status}. Hãy mở Instagram và đăng nhập trước.`,
-        );
-      return e.json();
-    }
-  }
-  // CSV with a BOM (so Excel reads Vietnamese names) and with cells that start
-  // like a formula prefixed by ' (names are written by other users).
-  function y(t, e) {
-    if (!t.length) throw new Error("Chưa có dữ liệu để export.");
-    const cell = (v) => {
-      let s = String(v ?? "");
-      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
-      return `"${s.replaceAll('"', '""')}"`;
-    };
-    const n = Object.keys(t[0]),
-      o = [n.join(","), ...t.map((row) => n.map((k) => cell(row[k])).join(","))].join("\n"),
-      r = URL.createObjectURL(new Blob(["﻿", o], { type: "text/csv;charset=utf-8" }));
-    GM_download({
-      url: r,
-      name: e,
-      saveAs: !1,
-      onerror: () => window.open(r, "_blank", "noopener"),
-    });
-    setTimeout(() => URL.revokeObjectURL(r), 3e4);
-  }
-  // "@name", "name" or a pasted profile URL -> "name".
-  function igUsername(input) {
-    const s = input.trim();
-    try {
-      if (/instagram\.com/i.test(s)) return new URL(/^https?:/i.test(s) ? s : `https://${s}`).pathname.split("/").filter(Boolean)[0] || "";
-    } catch {}
-    return s.replace(/^@/, "").replace(/\/.*$/, "");
-  }
-  async function scanList(input, type, log) {
-    const name = igUsername(input);
-    const info = await b(`/api/v1/users/web_profile_info/?username=${encodeURIComponent(name)}`, log);
-    const user = (info.data && info.data.user) || info.user;
-    if (!user || !(user.id || user.pk)) throw new Error(`Không tìm thấy @${name}.`);
-    const id = user.id || user.pk;
-    const total =
-      type === "followers"
-        ? ((user.edge_followed_by && user.edge_followed_by.count) ?? user.follower_count ?? 0)
-        : ((user.edge_follow && user.edge_follow.count) ?? user.following_count ?? 0);
-    const rows = [];
-    let maxId = null;
-    try {
-      while (!e) {
-        const q = new URLSearchParams({ count: "50", ...(maxId ? { max_id: maxId } : {}) });
-        const page = await b(`/api/v1/friendships/${id}/${type}/?${q}`, log);
-        rows.push(
-          ...(page.users || []).map((u) => ({
-            id: String(u.id || u.pk),
-            username: u.username,
-            full_name: u.full_name || "",
-            profile_pic_url: u.profile_pic_url || "",
-            is_verified: !!u.is_verified,
-          })),
-        );
-        log(`${type}: ${rows.length}/${total || "?"} @${name}`);
-        maxId = page.next_max_id || null;
-        if (!maxId) break;
-        await p(1100 + 900 * Math.random());
-      }
-    } finally {
-      // Keep what was collected even when a request failed midway.
-      if (rows.length) await GM_setValue(t, rows);
-    }
-    log(e ? `Đã dừng: lưu ${rows.length} tài khoản.` : `Hoàn tất: ${rows.length} tài khoản.`);
-  }
-  async function scanMetadata(log) {
-    const list = await GM_getValue(t, []);
-    if (!list.length) throw new Error("Chưa có kết quả followers/following để quét.");
-    const rows = [];
-    let failedInRow = 0;
-    try {
-      for (const [index, item] of list.entries()) {
-        if (e) break;
-        try {
-          const info = await b(`/api/v1/users/web_profile_info/?username=${encodeURIComponent(item.username)}`, log);
-          const u = (info.data && info.data.user) || info.user;
-          rows.push({
-            id: String(u.id || u.pk || ""),
-            username: u.username,
-            fullName: u.full_name || "",
-            mediaCount: Number(u.media_count ?? (u.edge_owner_to_timeline_media && u.edge_owner_to_timeline_media.count) ?? 0),
-            isPrivate: !!u.is_private,
-            isVerified: !!u.is_verified,
-            followedByViewer: !!u.followed_by_viewer,
-            followsViewer: !!u.follows_viewer,
-          });
-          failedInRow = 0;
-        } catch (err) {
-          log(`@${item.username}: ${err.message || err}`);
-          if (++failedInRow >= 5) throw new Error("5 lỗi liên tiếp, dừng quét metadata.");
-        }
-        log(`Metadata: ${index + 1}/${list.length}`);
-        await p(2e3 + 3e3 * Math.random());
-      }
-    } finally {
-      if (rows.length) await GM_setValue("sc:ig-metadata", rows);
-    }
-    log(`Metadata xong: ${rows.length} tài khoản.`);
-  }
-  function _() {
-    const n = document.createElement("button");
-    (n.id = "sc-launcher"), n.replaceChildren(scIcon("bolt")), (n.title = "Social All-in-One");
-    const o = document.createElement("section");
-    (o.id = "sc-panel"),
-      (o.hidden = !0),
-      (o.innerHTML = `<div class="sc-row"><strong>Social All-in-One</strong><span class="sc-muted" style="margin-left:auto">${u()}</span></div><div class="sc-muted">Instagram scanner chạy bằng phiên đăng nhập của tab này.</div><div class="sc-row"><input id="sc-user" class="sc-input" placeholder="Instagram username hoặc link profile"><select id="sc-type" class="sc-input"><option value="followers">Followers</option><option value="following">Following</option></select></div><div class="sc-row"><button id="sc-scan" class="sc-btn">Quét danh sách</button><button id="sc-meta" class="sc-btn alt">Quét metadata</button><button id="sc-stop" class="sc-btn danger">Dừng</button></div><div class="sc-row"><button id="sc-export-list" class="sc-btn alt">Export list CSV</button><button id="sc-export-meta" class="sc-btn alt">Export metadata CSV</button></div><pre id="sc-status" class="sc-status">Sẵn sàng.</pre>`);
-    const status = o.querySelector("#sc-status"),
-      log = (msg) => {
-        status.textContent = `${new Date().toLocaleTimeString()}  ${msg}\n${status.textContent || ""}`;
-      },
-      scanButtons = [o.querySelector("#sc-scan"), o.querySelector("#sc-meta")];
-    // One scan at a time: both share the stop flag.
-    const run = async (job) => {
-      if (scanButtons[0].disabled) return;
-      scanButtons.forEach((btn) => (btn.disabled = !0));
-      e = !1;
-      try {
-        await job();
-      } catch (err) {
-        log(`Lỗi: ${err.message || err}`);
-      } finally {
-        scanButtons.forEach((btn) => (btn.disabled = !1));
-      }
-    };
-    o.querySelector("#sc-scan").onclick = () =>
-      run(async () => {
-        const name = o.querySelector("#sc-user").value;
-        if (!name.trim()) throw new Error("Nhập username Instagram.");
-        await scanList(name, o.querySelector("#sc-type").value, log);
-      });
-    o.querySelector("#sc-meta").onclick = () => run(() => scanMetadata(log));
-    o.querySelector("#sc-stop").onclick = () => {
-      (e = !0), log("Đang yêu cầu dừng…");
-    };
-    o.querySelector("#sc-export-list").onclick = async () => {
-      try {
-        y(await GM_getValue(t, []), "instagram-list.csv"), log("Đã export list.");
-      } catch (err) {
-        log(`Lỗi: ${err.message || err}`);
-      }
-    };
-    o.querySelector("#sc-export-meta").onclick = async () => {
-      try {
-        y(await GM_getValue("sc:ig-metadata", []), "instagram-metadata.csv"), log("Đã export metadata.");
-      } catch (err) {
-        log(`Lỗi: ${err.message || err}`);
-      }
-    };
-    n.onclick = () => {
-      o.hidden = !o.hidden;
-    };
-    document.body.append(n, o);
   }
   // Instagram /saved/all-posts/: open the post, toggle its bookmark off inside
   // the dialog, confirm it flipped back to "Save", then close and hide the tile.
@@ -1016,10 +836,8 @@
         once: !0,
       });
     GM_addStyle(
-      "#sc-launcher{position:fixed;right:18px;bottom:18px;z-index:2147483646;width:40px;height:40px;padding:0;border:0;border-radius:50%;background:#635bff;color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:transform .15s ease}#sc-launcher:hover{transform:scale(1.06)}#sc-launcher .sc-icon{width:20px;height:20px}#sc-panel{position:fixed;right:18px;bottom:68px;z-index:2147483646;width:350px;max-height:75vh;overflow:auto;background:#161618;color:#e7e7ea;border:1px solid rgba(255,255,255,.1);border-radius:12px;padding:14px;font:13px system-ui,sans-serif}#sc-panel[hidden]{display:none}.sc-row{display:flex;gap:8px;margin:8px 0}.sc-row>*{min-width:0}.sc-input{flex:1;padding:8px;border:1px solid rgba(255,255,255,.12);border-radius:8px;background:rgba(255,255,255,.06);color:#fff}.sc-btn{padding:8px 10px;border:0;border-radius:8px;background:#635bff;color:#fff;cursor:pointer}.sc-btn:disabled{opacity:.5;cursor:wait}.sc-btn.alt{background:rgba(255,255,255,.08)}.sc-btn.danger{background:#b4232f}.sc-muted{color:#8d8d94;margin:6px 0}.sc-status{white-space:pre-wrap;max-height:160px;overflow:auto;padding:8px;background:rgba(0,0,0,.35);border-radius:8px}.sc-ov.sc-unsave-btn{right:8px;top:8px}.sc-ov.sc-thread-btn{right:10px;top:10px}.sc-in.sc-threads-all-btn{color:var(--barcelona-secondary-icon,currentColor)!important}"
+      ".sc-ov.sc-unsave-btn{right:8px;top:8px}.sc-ov.sc-thread-btn{right:10px;top:10px}.sc-in.sc-threads-all-btn{color:var(--barcelona-secondary-icon,currentColor)!important}"
     ),
-      // The ⚡ scanner only works on instagram.com (it calls Instagram APIs).
-      "instagram" === u() && _(),
       scWatchDom(w),
       "threads" === u() && scWatchDom(decorateThreadsAll),
       console.info("[Social All-in-One] active:", u());

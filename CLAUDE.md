@@ -25,7 +25,6 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - In the local loader each file runs as a separate `@require`. So shared helpers in `shared.js` are top-level `var` / `function` declarations (prefixed `sc`), not `const`.
 - Each site module is an IIFE gated by a hostname check (`location.hostname.includes(...) && (() => {...})()`).
 - `core.js` is an older file, partly minified (single-letter names). It holds:
-  - the Instagram ⚡ panel scanner;
   - Instagram Saved-page unsave;
   - Threads per-media download buttons and the "all" button (Threads has its own quick save);
   - the Threads post cache.
@@ -50,7 +49,9 @@ Each module hooks the page's `fetch` / XHR via `unsafeWindow` at `document-start
   - `viewer_image` for full-size photos;
   - `all_subattachments` for photo sets;
   - `dash_manifests` / `progressive_urls` for video.
-- **Instagram:** `i.instagram.com/api/v1/media/{id}/info/` via GM_xmlhttpRequest. The whole-profile download (stack button on the profile avatar) pages the profile tabs' own GraphQL queries (posts, reels, tagged, highlight tray + `PolarisStoriesV3HighlightsPageQuery`), built from scratch with the doc id, Relay provided variables and tokens read through `unsafeWindow.require`; the Reels/Tagged query modules only load with their tab, so a run clicks that tab first. Reels nodes carry no video links and are fetched with media info. `web_profile_info` and `/api/v1/feed/user/` are dead. The feed/post logic is ported from `D:/AgentWorks/ig-download`; read its `ARCHITECTURE.md` before changing carousel slide resolution or naming.
+- **Instagram:** same-origin `www.instagram.com/api/v1/media/{id}/info/` (`i.instagram.com` answers `"status":"fail"` since 2026-12). The whole-profile download (stack button on the profile avatar) pages the profile tabs' own GraphQL queries (posts, reels, tagged, highlight tray + `PolarisStoriesV3HighlightsPageQuery`), built from scratch with the doc id, Relay provided variables and tokens read through `unsafeWindow.require`; the Reels/Tagged query modules only load with their tab, so a run clicks that tab first. Reels nodes carry no video links and are fetched with media info. `web_profile_info` and `/api/v1/feed/user/` are dead. The feed/post logic is ported from `D:/AgentWorks/ig-download`; read its `ARCHITECTURE.md` before changing carousel slide resolution or naming.
+  - Inactive-following filter (user-minus button beside "following" on the viewer's own profile): list from `/api/v1/friendships/<ds_user_id>/following/`, latest post per account from the Posts query (first 4, newest `taken_at`, since pinned posts come first), results in GM key `igfollow:<viewer id>`, unfollow via `POST /api/v1/friendships/destroy/<id>/`, paced ~45 s apart and at most 50 an hour, stopping at the first refusal. `CurrentUserInitialData.USER_ID` can read `"0"`; use the `ds_user_id` cookie.
+- **Threads feed** pages through `/api/graphql` (XHR), profiles through `/graphql/query`; the hook must match both.
 - **Threads:** the page JSON plus GraphQL (`carousel_media`, `video_dash_manifest`).
 - **TikTok:** `__UNIVERSAL_DATA_FOR_REHYDRATION__` plus the `item_list` / `search` / `item/detail` / `related` API responses. Video downloads use the largest `bitrateInfo` stream.
 - **YouTube:** no direct download (adaptive streams need SABR). The button opens `ytg:<url-encoded link>`; `tools/ytg/ytg-protocol.reg` (run once by the user, HKCU only) maps that scheme to `tools/ytg/ytg-handler.ps1`, which accepts only http(s) links and runs `D:/AgentWorks/yt-dlp-gui/release/ytg.exe <link>` in a console. YouTube enforces Trusted Types, so never assign HTML strings (`innerHTML`) in code that runs there; `scIcon` builds SVG with DOM calls.

@@ -139,7 +139,8 @@ var SC_ICONS = {
   check: '<path d="M5 12l5 5l10 -10"/>',
   x: '<path d="M18 6l-12 12"/><path d="M6 6l12 12"/>',
   loader: '<path d="M12 3a9 9 0 1 0 9 9"/>',
-  bolt: '<path d="M13 3l0 7l6 0l-8 11l0 -7l-6 0l8 -11"/>',
+  "user-minus":
+    '<path d="M8 7a4 4 0 1 0 8 0a4 4 0 0 0 -8 0"/><path d="M6 21v-2a4 4 0 0 1 4 -4h4c.348 0 .686 .045 1.008 .128"/><path d="M16 19h6"/>',
   eye: '<path d="M10 12a2 2 0 1 0 4 0a2 2 0 0 0 -4 0"/><path d="M21 12c-2.4 4 -5.4 6 -9 6c-3.6 0 -6.6 -2 -9 -6c2.4 -4 5.4 -6 9 -6c3.6 0 6.6 2 9 6"/>',
   "eye-off":
     '<path d="M10.585 10.587a2 2 0 0 0 2.829 2.828"/><path d="M16.681 16.673a8.717 8.717 0 0 1 -4.681 1.327c-3.6 0 -6.6 -2 -9 -6c1.272 -2.12 2.712 -3.678 4.32 -4.674m2.86 -1.146a9.055 9.055 0 0 1 1.82 -.18c3.6 0 6.6 2 9 6c-.666 1.11 -1.379 2.067 -2.138 2.87"/><path d="M3 3l18 18"/>',
@@ -276,9 +277,7 @@ function scBestDashVideo(xml) {
 
 !(function () {
   "use strict";
-  const t = "sc:ig-results";
-  let e = !1,
-    n = {};
+  let n = {};
   const a = new Map(),
     i = new WeakMap(),
     s = new Map(),
@@ -295,8 +294,7 @@ function scBestDashVideo(xml) {
           : t.includes("threads.net") || t.includes("threads.com")
             ? "threads"
             : "unknown";
-    },
-    p = (t) => new Promise((e) => setTimeout(e, t));
+    };
   function h(t) {
     let e = 0n;
     for (const n of t) {
@@ -555,183 +553,6 @@ function scBestDashVideo(xml) {
       (l = void 0), g();
     });
     for (const ms of [150, 400, 800]) setTimeout(g, ms);
-  }
-  // Instagram private API through the tab's session. Rate limits (429) are
-  // retried with a growing pause instead of aborting a long scan.
-  async function b(t, log) {
-    for (let attempt = 1; ; attempt++) {
-      const e = await unsafeWindow.fetch(`https://i.instagram.com${t}`, {
-        credentials: "include",
-        headers: {
-          "X-IG-App-ID": "936619743392459",
-          "X-Requested-With": "XMLHttpRequest",
-          Accept: "application/json",
-        },
-      });
-      if (e.status === 429 && attempt <= 3) {
-        const wait = 30 * attempt;
-        log && log(`Instagram giới hạn tốc độ (429), chờ ${wait}s rồi thử lại…`);
-        await p(wait * 1e3);
-        continue;
-      }
-      if (!e.ok)
-        throw new Error(
-          `Instagram trả ${e.status}. Hãy mở Instagram và đăng nhập trước.`,
-        );
-      return e.json();
-    }
-  }
-  // CSV with a BOM (so Excel reads Vietnamese names) and with cells that start
-  // like a formula prefixed by ' (names are written by other users).
-  function y(t, e) {
-    if (!t.length) throw new Error("Chưa có dữ liệu để export.");
-    const cell = (v) => {
-      let s = String(v ?? "");
-      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
-      return `"${s.replaceAll('"', '""')}"`;
-    };
-    const n = Object.keys(t[0]),
-      o = [n.join(","), ...t.map((row) => n.map((k) => cell(row[k])).join(","))].join("\n"),
-      r = URL.createObjectURL(new Blob(["﻿", o], { type: "text/csv;charset=utf-8" }));
-    GM_download({
-      url: r,
-      name: e,
-      saveAs: !1,
-      onerror: () => window.open(r, "_blank", "noopener"),
-    });
-    setTimeout(() => URL.revokeObjectURL(r), 3e4);
-  }
-  // "@name", "name" or a pasted profile URL -> "name".
-  function igUsername(input) {
-    const s = input.trim();
-    try {
-      if (/instagram\.com/i.test(s)) return new URL(/^https?:/i.test(s) ? s : `https://${s}`).pathname.split("/").filter(Boolean)[0] || "";
-    } catch {}
-    return s.replace(/^@/, "").replace(/\/.*$/, "");
-  }
-  async function scanList(input, type, log) {
-    const name = igUsername(input);
-    const info = await b(`/api/v1/users/web_profile_info/?username=${encodeURIComponent(name)}`, log);
-    const user = (info.data && info.data.user) || info.user;
-    if (!user || !(user.id || user.pk)) throw new Error(`Không tìm thấy @${name}.`);
-    const id = user.id || user.pk;
-    const total =
-      type === "followers"
-        ? ((user.edge_followed_by && user.edge_followed_by.count) ?? user.follower_count ?? 0)
-        : ((user.edge_follow && user.edge_follow.count) ?? user.following_count ?? 0);
-    const rows = [];
-    let maxId = null;
-    try {
-      while (!e) {
-        const q = new URLSearchParams({ count: "50", ...(maxId ? { max_id: maxId } : {}) });
-        const page = await b(`/api/v1/friendships/${id}/${type}/?${q}`, log);
-        rows.push(
-          ...(page.users || []).map((u) => ({
-            id: String(u.id || u.pk),
-            username: u.username,
-            full_name: u.full_name || "",
-            profile_pic_url: u.profile_pic_url || "",
-            is_verified: !!u.is_verified,
-          })),
-        );
-        log(`${type}: ${rows.length}/${total || "?"} @${name}`);
-        maxId = page.next_max_id || null;
-        if (!maxId) break;
-        await p(1100 + 900 * Math.random());
-      }
-    } finally {
-      // Keep what was collected even when a request failed midway.
-      if (rows.length) await GM_setValue(t, rows);
-    }
-    log(e ? `Đã dừng: lưu ${rows.length} tài khoản.` : `Hoàn tất: ${rows.length} tài khoản.`);
-  }
-  async function scanMetadata(log) {
-    const list = await GM_getValue(t, []);
-    if (!list.length) throw new Error("Chưa có kết quả followers/following để quét.");
-    const rows = [];
-    let failedInRow = 0;
-    try {
-      for (const [index, item] of list.entries()) {
-        if (e) break;
-        try {
-          const info = await b(`/api/v1/users/web_profile_info/?username=${encodeURIComponent(item.username)}`, log);
-          const u = (info.data && info.data.user) || info.user;
-          rows.push({
-            id: String(u.id || u.pk || ""),
-            username: u.username,
-            fullName: u.full_name || "",
-            mediaCount: Number(u.media_count ?? (u.edge_owner_to_timeline_media && u.edge_owner_to_timeline_media.count) ?? 0),
-            isPrivate: !!u.is_private,
-            isVerified: !!u.is_verified,
-            followedByViewer: !!u.followed_by_viewer,
-            followsViewer: !!u.follows_viewer,
-          });
-          failedInRow = 0;
-        } catch (err) {
-          log(`@${item.username}: ${err.message || err}`);
-          if (++failedInRow >= 5) throw new Error("5 lỗi liên tiếp, dừng quét metadata.");
-        }
-        log(`Metadata: ${index + 1}/${list.length}`);
-        await p(2e3 + 3e3 * Math.random());
-      }
-    } finally {
-      if (rows.length) await GM_setValue("sc:ig-metadata", rows);
-    }
-    log(`Metadata xong: ${rows.length} tài khoản.`);
-  }
-  function _() {
-    const n = document.createElement("button");
-    (n.id = "sc-launcher"), n.replaceChildren(scIcon("bolt")), (n.title = "Social All-in-One");
-    const o = document.createElement("section");
-    (o.id = "sc-panel"),
-      (o.hidden = !0),
-      (o.innerHTML = `<div class="sc-row"><strong>Social All-in-One</strong><span class="sc-muted" style="margin-left:auto">${u()}</span></div><div class="sc-muted">Instagram scanner chạy bằng phiên đăng nhập của tab này.</div><div class="sc-row"><input id="sc-user" class="sc-input" placeholder="Instagram username hoặc link profile"><select id="sc-type" class="sc-input"><option value="followers">Followers</option><option value="following">Following</option></select></div><div class="sc-row"><button id="sc-scan" class="sc-btn">Quét danh sách</button><button id="sc-meta" class="sc-btn alt">Quét metadata</button><button id="sc-stop" class="sc-btn danger">Dừng</button></div><div class="sc-row"><button id="sc-export-list" class="sc-btn alt">Export list CSV</button><button id="sc-export-meta" class="sc-btn alt">Export metadata CSV</button></div><pre id="sc-status" class="sc-status">Sẵn sàng.</pre>`);
-    const status = o.querySelector("#sc-status"),
-      log = (msg) => {
-        status.textContent = `${new Date().toLocaleTimeString()}  ${msg}\n${status.textContent || ""}`;
-      },
-      scanButtons = [o.querySelector("#sc-scan"), o.querySelector("#sc-meta")];
-    // One scan at a time: both share the stop flag.
-    const run = async (job) => {
-      if (scanButtons[0].disabled) return;
-      scanButtons.forEach((btn) => (btn.disabled = !0));
-      e = !1;
-      try {
-        await job();
-      } catch (err) {
-        log(`Lỗi: ${err.message || err}`);
-      } finally {
-        scanButtons.forEach((btn) => (btn.disabled = !1));
-      }
-    };
-    o.querySelector("#sc-scan").onclick = () =>
-      run(async () => {
-        const name = o.querySelector("#sc-user").value;
-        if (!name.trim()) throw new Error("Nhập username Instagram.");
-        await scanList(name, o.querySelector("#sc-type").value, log);
-      });
-    o.querySelector("#sc-meta").onclick = () => run(() => scanMetadata(log));
-    o.querySelector("#sc-stop").onclick = () => {
-      (e = !0), log("Đang yêu cầu dừng…");
-    };
-    o.querySelector("#sc-export-list").onclick = async () => {
-      try {
-        y(await GM_getValue(t, []), "instagram-list.csv"), log("Đã export list.");
-      } catch (err) {
-        log(`Lỗi: ${err.message || err}`);
-      }
-    };
-    o.querySelector("#sc-export-meta").onclick = async () => {
-      try {
-        y(await GM_getValue("sc:ig-metadata", []), "instagram-metadata.csv"), log("Đã export metadata.");
-      } catch (err) {
-        log(`Lỗi: ${err.message || err}`);
-      }
-    };
-    n.onclick = () => {
-      o.hidden = !o.hidden;
-    };
-    document.body.append(n, o);
   }
   // Instagram /saved/all-posts/: open the post, toggle its bookmark off inside
   // the dialog, confirm it flipped back to "Save", then close and hide the tile.
@@ -1292,10 +1113,8 @@ function scBestDashVideo(xml) {
         once: !0,
       });
     GM_addStyle(
-      "#sc-launcher{position:fixed;right:18px;bottom:18px;z-index:2147483646;width:40px;height:40px;padding:0;border:0;border-radius:50%;background:#635bff;color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:transform .15s ease}#sc-launcher:hover{transform:scale(1.06)}#sc-launcher .sc-icon{width:20px;height:20px}#sc-panel{position:fixed;right:18px;bottom:68px;z-index:2147483646;width:350px;max-height:75vh;overflow:auto;background:#161618;color:#e7e7ea;border:1px solid rgba(255,255,255,.1);border-radius:12px;padding:14px;font:13px system-ui,sans-serif}#sc-panel[hidden]{display:none}.sc-row{display:flex;gap:8px;margin:8px 0}.sc-row>*{min-width:0}.sc-input{flex:1;padding:8px;border:1px solid rgba(255,255,255,.12);border-radius:8px;background:rgba(255,255,255,.06);color:#fff}.sc-btn{padding:8px 10px;border:0;border-radius:8px;background:#635bff;color:#fff;cursor:pointer}.sc-btn:disabled{opacity:.5;cursor:wait}.sc-btn.alt{background:rgba(255,255,255,.08)}.sc-btn.danger{background:#b4232f}.sc-muted{color:#8d8d94;margin:6px 0}.sc-status{white-space:pre-wrap;max-height:160px;overflow:auto;padding:8px;background:rgba(0,0,0,.35);border-radius:8px}.sc-ov.sc-unsave-btn{right:8px;top:8px}.sc-ov.sc-thread-btn{right:10px;top:10px}.sc-in.sc-threads-all-btn{color:var(--barcelona-secondary-icon,currentColor)!important}"
+      ".sc-ov.sc-unsave-btn{right:8px;top:8px}.sc-ov.sc-thread-btn{right:10px;top:10px}.sc-in.sc-threads-all-btn{color:var(--barcelona-secondary-icon,currentColor)!important}"
     ),
-      // The ⚡ scanner only works on instagram.com (it calls Instagram APIs).
-      "instagram" === u() && _(),
       scWatchDom(w),
       "threads" === u() && scWatchDom(decorateThreadsAll),
       console.info("[Social All-in-One] active:", u());
@@ -3173,7 +2992,7 @@ location.hostname.includes('instagram.com') && (() => {
   }
 
   // One GraphQL answer; retries with backoff on rate limits and bad answers.
-  async function runQuery(query, variables, run) {
+  async function runQuery(query, variables, run, attempts = 6) {
     for (let attempt = 0; ; attempt++) {
       stopped(run);
       const { body, lsd } = queryBody(query, variables);
@@ -3200,7 +3019,7 @@ location.hostname.includes('instagram.com') && (() => {
       const message = JSON.stringify(data?.errors || data || '').slice(0, 200);
       if (/checkpoint_required|login_required/.test(message)) throw new Error('Instagram yêu cầu xác minh/đăng nhập lại — đã dừng');
       const limited = res.status === 429 || /1675004|rate|limit/i.test(message);
-      if (attempt >= 5) throw new Error(`Instagram không trả dữ liệu (${res.status}${limited ? ', bị giới hạn tốc độ' : ''})`);
+      if (attempt >= attempts - 1) throw new Error(`Instagram không trả dữ liệu (${res.status}${limited ? ', bị giới hạn tốc độ' : ''})`);
       const wait = Math.min(60000, jitter(2000 * 2 ** attempt));
       run.status(`${limited ? 'Bị giới hạn tốc độ' : 'Lỗi tạm thời'} — thử lại sau ${Math.round(wait / 1000)} giây…`);
       await sleep(wait);
@@ -3499,6 +3318,389 @@ location.hostname.includes('instagram.com') && (() => {
     });
   }
 
+  // ---- Inactive following: scan, filter, unfollow ----
+  // A button beside "following" on the viewer's own profile opens a table of
+  // the accounts they follow with each one's latest post date. The list comes
+  // from the friendships API; the latest post from the profile Posts query
+  // (first four posts: pinned posts come first and can be older, so the
+  // newest of the four counts). Results persist per viewer, so a stopped or
+  // reloaded scan resumes, and checks older than a week are redone.
+  // Unfollows are slow on purpose (about 45 s apart, at most 50 an hour) and
+  // stop at the first refusal from Instagram.
+  const FOLLOW_RECHECK = 7 * 864e5;
+  const UNFOLLOW_GAP = 45000;
+  const UNFOLLOW_PER_HOUR = 50;
+  const MONTH = 30.44 * 864e5;
+  // The ds_user_id cookie; CurrentUserInitialData.USER_ID can read "0".
+  const viewerId = () => {
+    const id = (document.cookie.match(/(?:^|; )ds_user_id=(\d+)/) || [])[1] || pageRequire('CurrentUserInitialData')?.USER_ID;
+    return id && id !== '0' ? id : null;
+  };
+  const followKey = () => `igfollow:${viewerId()}`;
+  const loadFollowing = () => GM_getValue(followKey(), null) || { users: {}, order: [] };
+  const storeFollowing = (state) => GM_setValue(followKey(), state);
+  const keptIds = () => new Set(GM_getValue('igfollow:keep', []));
+  const apiHeaders = () => ({
+    'x-ig-app-id': findAppId(),
+    'x-csrftoken': (document.cookie.match(/(?:^|; )csrftoken=([^;]+)/) || [])[1] || '',
+    'x-requested-with': 'XMLHttpRequest',
+  });
+
+  // A REST call with backoff on 429; a checkpoint/login answer stops the run.
+  async function apiJson(path, run, init = {}) {
+    for (let attempt = 0; ; attempt++) {
+      stopped(run);
+      const res = await fetch(path, { credentials: 'include', ...init, headers: { ...apiHeaders(), ...init.headers } });
+      if (res.redirected && /\/(challenge|checkpoint|accounts\/login)/.test(res.url)) {
+        throw new Error('Instagram yêu cầu xác minh/đăng nhập lại — đã dừng để giữ an toàn tài khoản');
+      }
+      let data = null;
+      try { data = await res.json(); } catch (_) {}
+      if (/checkpoint_required|login_required|challenge_required/.test(data?.message || '')) {
+        throw new Error('Instagram yêu cầu xác minh/đăng nhập lại — đã dừng');
+      }
+      if (res.ok && data?.status !== 'fail') return data;
+      if (init.method === 'POST' || res.status !== 429 || attempt >= 4) {
+        const reason = data?.feedback_title || data?.feedback_message || data?.message || `HTTP ${res.status}`;
+        throw new Error(`Instagram từ chối: ${reason}`);
+      }
+      const wait = Math.min(120000, jitter(15000 * 2 ** attempt));
+      run.status(`Bị giới hạn tốc độ — thử lại sau ${Math.round(wait / 1000)} giây…`);
+      await sleep(wait);
+    }
+  }
+
+  async function scanFollowingList(state, run) {
+    const me = viewerId();
+    if (!me) throw new Error('Chưa đọc được tài khoản đang đăng nhập — tải lại trang');
+    const order = [];
+    let maxId = '';
+    for (;;) {
+      const query = new URLSearchParams({ count: '50', ...(maxId ? { max_id: maxId } : {}) });
+      const page = await apiJson(`/api/v1/friendships/${me}/following/?${query}`, run);
+      for (const u of page.users || []) {
+        const id = String(u.pk || u.id);
+        order.push(id);
+        state.users[id] = {
+          ...state.users[id],
+          id,
+          username: u.username,
+          fullName: u.full_name || '',
+          pic: u.profile_pic_url || '',
+          isPrivate: !!u.is_private,
+          isVerified: !!u.is_verified,
+          isFavorite: !!u.is_favorite,
+        };
+        delete state.users[id].unfollowed;
+      }
+      run.status(`Đang lấy danh sách following: ${order.length} tài khoản…`);
+      maxId = page.next_max_id || '';
+      if (!maxId) break;
+      await sleep(jitter(2000));
+    }
+    if (!order.length) throw new Error('Instagram trả danh sách following rỗng — tải lại trang rồi thử lại');
+    // A full list replaces the old one: accounts no longer followed drop out.
+    const listed = new Set(order);
+    for (const id of Object.keys(state.users)) if (!listed.has(id)) delete state.users[id];
+    state.order = order;
+    state.listedAt = Date.now();
+    storeFollowing(state);
+  }
+
+  async function scanActivity(state, run) {
+    const todo = state.order.filter((id) => {
+      const u = state.users[id];
+      return u && !u.unfollowed && !(u.checked && Date.now() - u.checked < FOLLOW_RECHECK);
+    });
+    let failedInRow = 0;
+    for (const [i, id] of todo.entries()) {
+      stopped(run);
+      const user = state.users[id];
+      run.status(`Kiểm tra bài mới nhất: ${i + 1}/${todo.length} · @${user.username}`);
+      try {
+        const connection = await runQuery(QUERIES.posts, {
+          after: null, before: null, first: 4, last: null, username: user.username,
+          data: { count: 4, include_reel_media_seen_timestamp: true, include_relationship_info: true, latest_besties_reel_media: true, latest_reel_media: true },
+        }, run, 3);
+        const times = (connection.edges || []).map((edge) => edge.node?.taken_at || 0);
+        user.last = times.length ? Math.max(...times) * 1000 : 0;
+        user.checked = Date.now();
+        delete user.error;
+        failedInRow = 0;
+      } catch (err) {
+        if (run.stopped || /xác minh|đăng nhập/.test(err.message)) throw err;
+        user.error = err.message;
+        if (++failedInRow >= 5) throw new Error('5 tài khoản lỗi liên tiếp — đã dừng, thử lại sau');
+      }
+      storeFollowing(state);
+      run.render();
+      await sleep(jitter(3000));
+    }
+  }
+
+  // Waits with a countdown in the status line; a stop ends the wait.
+  async function countdown(ms, run, label) {
+    for (let end = Date.now() + ms; Date.now() < end; ) {
+      stopped(run);
+      run.status(`${label} ${Math.ceil((end - Date.now()) / 1000)} giây…`);
+      await sleep(1000);
+    }
+  }
+
+  async function unfollowAccounts(state, ids, run) {
+    for (const [i, id] of ids.entries()) {
+      stopped(run);
+      const user = state.users[id];
+      const recent = GM_getValue('igunfollow:log', []).filter((time) => Date.now() - time < 3600000);
+      if (recent.length >= UNFOLLOW_PER_HOUR) {
+        await countdown(recent[0] + 3600000 - Date.now() + 5000, run, `Đã đủ ${UNFOLLOW_PER_HOUR} unfollow trong 1 giờ — tiếp tục sau`);
+      }
+      run.status(`Unfollow ${i + 1}/${ids.length}: @${user.username}…`);
+      await apiJson(`/api/v1/friendships/destroy/${id}/`, run, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ user_id: id }),
+      });
+      user.unfollowed = Date.now();
+      storeFollowing(state);
+      GM_setValue('igunfollow:log', [...recent, Date.now()]);
+      run.done++;
+      run.render();
+      if (i < ids.length - 1) await countdown(jitter(UNFOLLOW_GAP), run, `Đã unfollow @${user.username}. Tài khoản tiếp theo sau`);
+    }
+  }
+
+  const monthsAgo = (time) => Math.floor((Date.now() - time) / MONTH);
+  function activityText(user) {
+    if (user.unfollowed) return 'Đã unfollow';
+    if (user.error) return 'Lỗi — sẽ thử lại';
+    if (!user.checked) return 'Chưa quét';
+    if (!user.last) return 'Chưa có bài';
+    const months = monthsAgo(user.last);
+    return `${new Date(user.last).toLocaleDateString('vi-VN')} (${months ? `${months} tháng trước` : 'trong tháng'})`;
+  }
+
+  function followingCsv(rows, kept) {
+    const cell = (value) => {
+      let s = String(value ?? '');
+      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+      return `"${s.replaceAll('"', '""')}"`;
+    };
+    const head = ['username', 'full_name', 'last_post', 'months_since_post', 'private', 'verified', 'favorite', 'kept', 'unfollowed'];
+    const lines = rows.map((u) => [
+      u.username, u.fullName, u.last ? new Date(u.last).toISOString().slice(0, 10) : '', u.last ? monthsAgo(u.last) : '',
+      u.isPrivate, u.isVerified, u.isFavorite, kept.has(u.id), u.unfollowed ? new Date(u.unfollowed).toISOString() : '',
+    ].map(cell).join(','));
+    const url = URL.createObjectURL(new Blob(['﻿', [head.join(','), ...lines].join('\n')], { type: 'text/csv;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `instagram-following-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+
+  let followingFilter = null;
+  function openFollowingFilter() {
+    if (followingFilter) return;
+    const state = loadFollowing();
+    const selected = new Set();
+    let run = null;
+    const overlay = document.createElement('div');
+    overlay.className = 'sc-igf';
+    overlay.innerHTML =
+      '<div class="sc-igf-box">' +
+      '<div class="sc-igf-head"><b>Lọc following không hoạt động</b><button class="sc-igf-close" title="Đóng">✕</button></div>' +
+      '<div class="sc-igf-bar">' +
+      '<button class="sc-igf-scan sc-igf-primary">Quét</button>' +
+      '<label>Không đăng bài trong <input type="number" min="1" value="12" class="sc-igf-months"> tháng</label>' +
+      '<label><input type="checkbox" class="sc-igf-empty" checked> Tính cả tài khoản chưa có bài</label>' +
+      '<label><input type="checkbox" class="sc-igf-verified"> Bỏ qua tick xanh</label>' +
+      '<label><input type="checkbox" class="sc-igf-fav" checked> Bỏ qua Favorites</label>' +
+      '<label><input type="checkbox" class="sc-igf-showkept"> Hiện tài khoản đã giữ lại</label>' +
+      '</div>' +
+      '<div class="sc-igf-status"></div>' +
+      '<div class="sc-igf-list"><table><thead><tr><th><input type="checkbox" class="sc-igf-all" title="Chọn tất cả"></th><th></th><th>Tài khoản</th><th>Bài mới nhất</th><th></th><th></th></tr></thead><tbody></tbody></table></div>' +
+      '<div class="sc-igf-foot"><span class="sc-igf-count"></span><button class="sc-igf-csv">Export CSV</button><button class="sc-igf-unfollow sc-igf-danger">Unfollow đã chọn</button></div>' +
+      '</div>';
+    const $ = (selector) => overlay.querySelector(selector);
+    const statusLine = $('.sc-igf-status');
+    const setStatus = (text) => { statusLine.textContent = text; };
+    const scanButton = $('.sc-igf-scan');
+    const unfollowButton = $('.sc-igf-unfollow');
+
+    const filters = () => ({
+      cutoff: Date.now() - (parseInt($('.sc-igf-months').value, 10) || 12) * MONTH,
+      empty: $('.sc-igf-empty').checked,
+      verified: $('.sc-igf-verified').checked,
+      fav: $('.sc-igf-fav').checked,
+      showKept: $('.sc-igf-showkept').checked,
+    });
+    // Inactive accounts by the current filters, oldest post first; accounts
+    // unfollowed in this table stay listed, greyed out.
+    function matches() {
+      const f = filters();
+      const kept = keptIds();
+      return state.order.map((id) => state.users[id]).filter((u) => {
+        if (!u) return false;
+        if (u.unfollowed) return true;
+        if (!u.checked || u.error) return false;
+        if (u.last ? u.last >= f.cutoff : !f.empty) return false;
+        if ((f.verified && u.isVerified) || (f.fav && u.isFavorite)) return false;
+        return f.showKept || !kept.has(u.id);
+      }).sort((a, b) => !!a.unfollowed - !!b.unfollowed || (a.last || 0) - (b.last || 0));
+    }
+
+    function render() {
+      const kept = keptIds();
+      const rows = matches();
+      const live = new Set(rows.filter((u) => !u.unfollowed).map((u) => u.id));
+      for (const id of selected) if (!live.has(id)) selected.delete(id);
+      const body = $('tbody');
+      body.replaceChildren(...rows.map((u) => {
+        const tr = document.createElement('tr');
+        if (u.unfollowed) tr.className = 'sc-igf-gone';
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.checked = selected.has(u.id);
+        box.disabled = !!u.unfollowed;
+        box.addEventListener('change', () => {
+          box.checked ? selected.add(u.id) : selected.delete(u.id);
+          counts();
+        });
+        const pic = document.createElement('img');
+        pic.src = u.pic;
+        pic.loading = 'lazy';
+        const who = document.createElement('div');
+        const link = document.createElement('a');
+        link.href = `/${u.username}/`;
+        link.target = '_blank';
+        link.textContent = `@${u.username}`;
+        const name = document.createElement('small');
+        name.textContent = u.fullName;
+        who.append(link, name);
+        const tags = [u.isPrivate && 'Private', u.isVerified && 'Tick xanh', u.isFavorite && 'Favorite', kept.has(u.id) && 'Giữ lại'].filter(Boolean).join(' · ');
+        const keep = document.createElement('button');
+        keep.className = 'sc-igf-keep';
+        keep.textContent = kept.has(u.id) ? 'Bỏ giữ' : 'Giữ lại';
+        keep.title = 'Tài khoản giữ lại sẽ không hiện trong danh sách lọc';
+        keep.hidden = !!u.unfollowed;
+        keep.addEventListener('click', () => {
+          const next = keptIds();
+          next.has(u.id) ? next.delete(u.id) : next.add(u.id);
+          GM_setValue('igfollow:keep', [...next]);
+          render();
+        });
+        const cells = [box, pic, who, activityText(u), tags, keep].map((content) => {
+          const td = document.createElement('td');
+          td.append(content);
+          return td;
+        });
+        tr.append(...cells);
+        return tr;
+      }));
+      $('.sc-igf-all').checked = live.size > 0 && selected.size === live.size;
+      counts();
+    }
+    function counts() {
+      const users = state.order.map((id) => state.users[id]).filter(Boolean);
+      const checked = users.filter((u) => u.checked && !u.error).length;
+      const inactive = matches().filter((u) => !u.unfollowed).length;
+      $('.sc-igf-count').textContent = state.order.length
+        ? `Đã quét ${checked}/${users.length} · ${inactive} không hoạt động · chọn ${selected.size}`
+        : 'Chưa có dữ liệu — bấm Quét.';
+      unfollowButton.textContent = run?.kind === 'unfollow' ? 'Dừng' : `Unfollow đã chọn (${selected.size})`;
+    }
+
+    // One job at a time; its button turns into Stop while it runs.
+    async function start(kind, job) {
+      if (run) {
+        if (run.kind === kind) {
+          run.stopped = true;
+          setStatus('Đang dừng…');
+        }
+        return;
+      }
+      run = { kind, stopped: false, done: 0, status: setStatus, render };
+      const button = kind === 'scan' ? scanButton : unfollowButton;
+      const current = run;
+      button.textContent = 'Dừng';
+      try {
+        setStatus(await job(current));
+      } catch (err) {
+        setStatus(err.message || String(err));
+      } finally {
+        run = null;
+        scanButton.textContent = 'Quét';
+        render();
+      }
+    }
+
+    scanButton.addEventListener('click', () => start('scan', async (current) => {
+      await scanFollowingList(state, current);
+      render();
+      await scanActivity(state, current);
+      return `Xong — đã quét ${state.order.length} tài khoản. Kết quả được lưu; lần quét sau chỉ kiểm tra lại tài khoản quá 7 ngày.`;
+    }));
+    unfollowButton.addEventListener('click', () => {
+      if (run?.kind === 'unfollow') return void start('unfollow');
+      if (run) return;
+      const ids = matches().filter((u) => selected.has(u.id) && !u.unfollowed).map((u) => u.id);
+      if (!ids.length) return void setStatus('Chọn ít nhất một tài khoản.');
+      const minutes = Math.ceil((ids.length * UNFOLLOW_GAP) / 60000);
+      if (!confirm(`Unfollow ${ids.length} tài khoản?\n\nMỗi tài khoản cách nhau khoảng 45 giây, tối đa ${UNFOLLOW_PER_HOUR}/giờ (ít nhất ~${minutes} phút). Giữ tab này mở; bấm Dừng để ngừng bất cứ lúc nào.`)) return;
+      start('unfollow', async (current) => {
+        await unfollowAccounts(state, ids, current);
+        return `Xong — đã unfollow ${current.done} tài khoản.`;
+      });
+    });
+    $('.sc-igf-all').addEventListener('change', (e) => {
+      for (const u of matches()) if (!u.unfollowed) e.target.checked ? selected.add(u.id) : selected.delete(u.id);
+      render();
+    });
+    overlay.querySelectorAll('.sc-igf-bar input').forEach((input) => input.addEventListener('input', render));
+    $('.sc-igf-csv').addEventListener('click', () => {
+      const rows = state.order.map((id) => state.users[id]).filter(Boolean);
+      if (!rows.length) return void setStatus('Chưa có dữ liệu để export.');
+      followingCsv(rows, keptIds());
+    });
+    const close = () => {
+      if (run) run.stopped = true;
+      overlay.remove();
+      followingFilter = null;
+    };
+    $('.sc-igf-close').addEventListener('click', close);
+    overlay.addEventListener('click', (e) => { if (e.target === overlay && !run) close(); });
+    ['pointerdown', 'mousedown', 'click', 'keydown', 'keypress', 'keyup', 'wheel'].forEach((type) => overlay.addEventListener(type, (e) => e.stopPropagation()));
+    setStatus(state.listedAt
+      ? `Dữ liệu từ ${new Date(state.listedAt).toLocaleString('vi-VN')}. Bấm Quét để cập nhật và quét tiếp phần còn thiếu.`
+      : 'Bấm Quét: lấy danh sách following rồi kiểm tra bài mới nhất của từng tài khoản (~3 giây/tài khoản).');
+    document.body.append(overlay);
+    followingFilter = overlay;
+    render();
+  }
+
+  // Own profile only: Instagram shows "Edit profile" there.
+  function decorateFollowingLink() {
+    const username = profileUsername();
+    if (!username || !document.querySelector('a[href="/accounts/edit/"]')) return;
+    // The "N following" link: older pages link /<user>/following/, current
+    // ones href="#" with the count as text.
+    const path = `/${username.toLowerCase()}/following/`;
+    const link = [...document.querySelectorAll('header a')].find((a) =>
+      (a.getAttribute('href') || '').toLowerCase() === path || /^[\d.,\s]+[KkMm]?\s*(following|đang theo dõi)$/i.test(a.textContent.trim()));
+    if (!link || link.parentElement.querySelector('.sc-ig-unfollow')) return;
+    const button = scButton('inline', 'user-minus', 'Lọc following không hoạt động', { small: true });
+    button.classList.add('sc-ig-unfollow');
+    button.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openFollowingFilter();
+    }, true);
+    link.after(button);
+  }
+
   // ---- Hotkeys ----
   // A / D move the carousel; S downloads the open story or the targeted post,
   // Shift+S the whole post.
@@ -3564,6 +3766,21 @@ location.hostname.includes('instagram.com') && (() => {
       '.sc-ig-pp-title{font-weight:600}.sc-ig-pp-row{display:flex;gap:8px}.sc-ig-pp-row button{flex:1;padding:6px;border:0;border-radius:8px;cursor:pointer;font:inherit;font-weight:600;background:#3a3a3c;color:inherit}' +
       `.sc-ig-pp-row .sc-ig-pp-start{background:${SC_ACCENT};color:#fff}.sc-ig-pp-status{color:#aeaeb2;white-space:pre-wrap}` +
       '#sc-ig-page-dl{position:fixed;right:74px;bottom:22px;z-index:2147483646}' +
+      '.sc-in.sc-ig-unfollow{vertical-align:middle;margin-left:4px!important}' +
+      '.sc-igf{position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;font:13px/1.4 system-ui,sans-serif}' +
+      '.sc-igf-box{width:min(860px,94vw);height:min(760px,90vh);display:flex;flex-direction:column;gap:10px;padding:16px;border-radius:14px;background:#1c1c1e;color:#f2f2f2;border:1px solid rgba(255,255,255,.12);box-shadow:0 12px 40px rgba(0,0,0,.5)}' +
+      '.sc-igf-head{display:flex;justify-content:space-between;align-items:center;font-size:15px}' +
+      '.sc-igf button{padding:6px 12px;border:0;border-radius:8px;cursor:pointer;font:inherit;font-weight:600;background:#3a3a3c;color:inherit}' +
+      `.sc-igf .sc-igf-primary{background:${SC_ACCENT};color:#fff}.sc-igf .sc-igf-danger{background:#b4232f;color:#fff}.sc-igf .sc-igf-close{background:none;padding:4px 8px}` +
+      '.sc-igf-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px}.sc-igf-bar label{display:flex;align-items:center;gap:6px;cursor:pointer}' +
+      '.sc-igf-months{width:56px;padding:4px 6px;border-radius:6px;border:1px solid rgba(255,255,255,.2);background:#2c2c2e;color:inherit;font:inherit}' +
+      '.sc-igf-status{color:#aeaeb2;min-height:18px}' +
+      '.sc-igf-list{flex:1;overflow:auto;border:1px solid rgba(255,255,255,.08);border-radius:10px}' +
+      '.sc-igf table{width:100%;border-collapse:collapse}.sc-igf th{position:sticky;top:0;background:#2c2c2e;text-align:left;font-weight:600;padding:6px 8px}' +
+      '.sc-igf td{padding:5px 8px;border-top:1px solid rgba(255,255,255,.06);vertical-align:middle}.sc-igf td img{width:32px;height:32px;border-radius:50%;display:block}' +
+      '.sc-igf td a{color:inherit;font-weight:600;text-decoration:none}.sc-igf td small{display:block;color:#8e8e93}.sc-igf td:nth-child(5){color:#8e8e93}' +
+      '.sc-igf .sc-igf-keep{padding:3px 8px;font-weight:500}.sc-igf-gone{opacity:.45}' +
+      '.sc-igf-foot{display:flex;align-items:center;gap:8px}.sc-igf-count{flex:1;color:#aeaeb2}' +
       `#sc-ig-ghost{position:fixed;right:74px;bottom:64px;z-index:2147483646}#sc-ig-ghost[data-active]{background:${SC_ACCENT}!important;border-color:${SC_ACCENT}!important}`,
   );
 
@@ -3573,6 +3790,7 @@ location.hostname.includes('instagram.com') && (() => {
     scanReels();
     syncStoryButton();
     decorateProfileAvatar();
+    decorateFollowingLink();
     decorateGrid();
     refreshHotkeyIndicator();
   });
