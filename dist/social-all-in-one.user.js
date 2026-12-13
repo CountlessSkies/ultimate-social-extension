@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Social All-in-One
 // @namespace    github.com/CountlessSkies/ultimate-social-extension
-// @version      2026.12.10.2002
+// @version      2026.12.13.1934
 // @description  Media download and quick save for Facebook, Instagram, Threads, TikTok and YouTube.
 // @match        https://*.facebook.com/*
 // @match        https://*.instagram.com/*
@@ -3352,8 +3352,9 @@ location.hostname.includes('instagram.com') && (() => {
   // A button beside "following" on the viewer's own profile opens a table of
   // the accounts they follow with each one's latest post date. The list comes
   // from the friendships API; the latest post from the profile Posts query
-  // (first four posts: pinned posts come first and can be older, so the
-  // newest of the four counts). Results persist per viewer, so a stopped or
+  // (first page of 12, as the profile asks: smaller pages can come back
+  // empty for some accounts; pinned posts come first and can be older, so
+  // the newest on the page counts). Results persist per viewer, so a stopped or
   // reloaded scan resumes, and checks older than a week are redone.
   // Unfollows are slow on purpose (about 45 s apart, at most 50 an hour) and
   // stop at the first refusal from Instagram.
@@ -3440,7 +3441,9 @@ location.hostname.includes('instagram.com') && (() => {
   async function scanActivity(state, run) {
     const todo = state.order.filter((id) => {
       const u = state.users[id];
-      return u && !u.unfollowed && !(u.checked && Date.now() - u.checked < FOLLOW_RECHECK);
+      // "No posts" from before the page size fix (v2) may be wrong: redo it.
+      const stale = !u?.checked || Date.now() - u.checked >= FOLLOW_RECHECK || (!u.last && u.v !== 2);
+      return u && !u.unfollowed && stale;
     });
     let failedInRow = 0;
     for (const [i, id] of todo.entries()) {
@@ -3449,12 +3452,15 @@ location.hostname.includes('instagram.com') && (() => {
       run.status(`Kiểm tra bài mới nhất: ${i + 1}/${todo.length} · @${user.username}`);
       try {
         const connection = await runQuery(QUERIES.posts, {
-          after: null, before: null, first: 4, last: null, username: user.username,
-          data: { count: 4, include_reel_media_seen_timestamp: true, include_relationship_info: true, latest_besties_reel_media: true, latest_reel_media: true },
+          after: null, before: null, first: 12, last: null, username: user.username,
+          data: { count: 12, include_reel_media_seen_timestamp: true, include_relationship_info: true, latest_besties_reel_media: true, latest_reel_media: true },
         }, run, 3);
-        const times = (connection.edges || []).map((edge) => edge.node?.taken_at || 0);
+        const times = (connection.edges || []).map((edge) => edge.node?.taken_at || 0).filter(Boolean);
+        // An empty page that still has more is not "no posts".
+        if (!times.length && connection.page_info?.has_next_page) throw new Error('Instagram trả trang bài rỗng');
         user.last = times.length ? Math.max(...times) * 1000 : 0;
         user.checked = Date.now();
+        user.v = 2;
         delete user.error;
         failedInRow = 0;
       } catch (err) {
