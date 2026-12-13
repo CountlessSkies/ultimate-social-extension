@@ -1296,8 +1296,8 @@ location.hostname.includes('instagram.com') && (() => {
   async function scanActivity(state, run) {
     const todo = state.order.filter((id) => {
       const u = state.users[id];
-      // "No posts" from before the page size fix (v2) may be wrong: redo it.
-      const stale = !u?.checked || Date.now() - u.checked >= FOLLOW_RECHECK || (!u.last && u.v !== 2);
+      // Results from before the page size fix (v2) may be wrong: redo them.
+      const stale = !u?.checked || Date.now() - u.checked >= FOLLOW_RECHECK || u.v !== 2;
       return u && !u.unfollowed && stale;
     });
     let failedInRow = 0;
@@ -1310,9 +1310,13 @@ location.hostname.includes('instagram.com') && (() => {
           after: null, before: null, first: 12, last: null, username: user.username,
           data: { count: 12, include_reel_media_seen_timestamp: true, include_relationship_info: true, latest_besties_reel_media: true, latest_reel_media: true },
         }, run, 3);
-        const times = (connection.edges || []).map((edge) => edge.node?.taken_at || 0).filter(Boolean);
-        // An empty page that still has more is not "no posts".
-        if (!times.length && connection.page_info?.has_next_page) throw new Error('Instagram trả trang bài rỗng');
+        const nodes = (connection.edges || []).map((edge) => edge.node).filter((node) => node?.taken_at);
+        const times = nodes.map((node) => node.taken_at);
+        // A page that still has more but holds no posts, or only pinned ones
+        // (often old), does not show the latest post: retry on a later scan.
+        if (connection.page_info?.has_next_page && !nodes.some((node) => !node.timeline_pinned_user_ids?.length)) {
+          throw new Error('Instagram trả trang bài thiếu');
+        }
         user.last = times.length ? Math.max(...times) * 1000 : 0;
         user.checked = Date.now();
         user.v = 2;
